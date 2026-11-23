@@ -3,6 +3,7 @@ package com.securemail.app;
 import android.Manifest;
 import android.animation.ObjectAnimator;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
@@ -11,6 +12,7 @@ import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.PorterDuff;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -19,12 +21,16 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.text.InputType;
 import android.util.Base64;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
 import android.webkit.URLUtil;
@@ -36,11 +42,13 @@ import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.WebViewDatabase;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -50,41 +58,54 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 
 /**
- * Single-site browser for e.mail.ru protected by a PIN.
- * Two wrong PIN entries in a row erase all cookies (login), history, cache and web storage.
+ * Mail Secure: a passcode-protected single-site browser (default https://e.mail.ru/).
+ * Two wrong passcodes in a row silently erase login, cookies, history, cache and site storage.
  */
 public class MainActivity extends Activity {
 
-    private static final String HOME_URL = "https://e.mail.ru/";
+    private static final String DEFAULT_URL = "https://e.mail.ru/";
     private static final int MAX_WRONG_ATTEMPTS = 2;
-    private static final int PIN_LENGTH = 4;
+    private static final int PIN_MIN = 4;
+    private static final int PIN_MAX = 16;
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_STORAGE = 1002;
 
     private static final String PREFS = "secure_lock";
     private static final String KEY_HASH = "pin_hash";
     private static final String KEY_SALT = "pin_salt";
+    private static final String KEY_LEN = "pin_length";
     private static final String KEY_FAILS = "wrong_attempts";
+    private static final String KEY_URL = "home_url";
+    private static final String KEY_SETUP_DONE = "setup_done";
 
     private SharedPreferences prefs;
+
+    // views
     private FrameLayout root;
+    private LinearLayout browserColumn;
     private WebView webView;
     private ProgressBar progressBar;
+    private LinearLayout bottomBar;
+    private ImageView btnBack, btnForward;
+    private View homeView;
+    private EditText urlField;
+    private TextView homeSiteText;
     private LinearLayout lockView;
-    private TextView subtitleText;
-    private TextView errorText;
+    private TextView subtitleText, errorText, cancelText;
     private LinearLayout dotsRow;
-    private final View[] dots = new View[PIN_LENGTH];
-    private boolean inputBlocked = false;
+    private View confirmKey;
 
+    // state
     private final StringBuilder entered = new StringBuilder();
     private String newPinFirstEntry = null;
-    private boolean siteLoaded = false;
+    private boolean changingPin = false;
+    private boolean inputBlocked = false;
     private boolean clearHistoryOnNextLoad = false;
     private boolean pickingFile = false;
+    private String lastLoadedHome = null;
     private ValueCallback<Uri[]> fileCallback;
 
-    // ------------------------------------------------------------------ lifecycle
+    // ================================================================== lifecycle
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -95,28 +116,41 @@ public class MainActivity extends Activity {
                 WindowManager.LayoutParams.FLAG_SECURE);
 
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-
         loadPalette();
+
         root = new FrameLayout(this);
 
+        browserColumn = new LinearLayout(this);
+        browserColumn.setOrientation(LinearLayout.VERTICAL);
         webView = new WebView(this);
         setupWebView();
-        root.addView(webView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        browserColumn.addView(webView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        bottomBar = buildBottomBar();
+        browserColumn.addView(bottomBar);
+        root.addView(browserColumn, matchParent());
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setVisibility(View.GONE);
-        FrameLayout.LayoutParams pbLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.TOP);
-        root.addView(progressBar, pbLp);
+        progressBar.setProgressTintList(ColorStateList.valueOf(COLOR_ACCENT));
+        root.addView(progressBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP));
+
+        homeView = buildHomeView();
+        homeView.setVisibility(View.GONE);
+        root.addView(homeView, matchParent());
 
         lockView = buildLockView();
-        root.addView(lockView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(lockView, matchParent());
 
         setContentView(root);
         showLock(null);
+
+        // Start loading the mail site right away, behind the lock screen,
+        // so it is already open by the time the passcode is entered.
+        lastLoadedHome = homeUrl();
+        webView.loadUrl(lastLoadedHome);
     }
 
     @Override
@@ -141,7 +175,13 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (lockView.getVisibility() == View.VISIBLE) {
-            moveTaskToBack(true);
+            if (changingPin) {
+                cancelChangePin();
+            } else {
+                moveTaskToBack(true);
+            }
+        } else if (homeView.getVisibility() == View.VISIBLE) {
+            saveUrlAndOpen();
         } else if (webView.canGoBack()) {
             webView.goBack();
         } else {
@@ -162,13 +202,28 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------------------------------ WebView
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        boolean wasDark = dark;
+        loadPalette();
+        if (wasDark != dark) {
+            rebuildChrome();
+        }
+    }
+
+    // ================================================================== WebView
+
+    private String homeUrl() {
+        return prefs.getString(KEY_URL, DEFAULT_URL);
+    }
 
     private void setupWebView() {
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);    // reuse cached files for fast start
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
         s.setBuiltInZoomControls(true);
@@ -179,8 +234,12 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
         s.setSaveFormData(false);
+        s.setOffscreenPreRaster(true);               // render while hidden behind the lock
         if (Build.VERSION.SDK_INT >= 33) {
-            s.setAlgorithmicDarkeningAllowed(true);   // dark page when phone is in dark mode
+            s.setAlgorithmicDarkeningAllowed(true);  // dark page when phone is in dark mode
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
         }
 
         CookieManager cm = CookieManager.getInstance();
@@ -199,7 +258,13 @@ public class MainActivity extends Activity {
                     view.clearHistory();
                     clearHistoryOnNextLoad = false;
                 }
+                updateNavButtons();
                 CookieManager.getInstance().flush();
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                updateNavButtons();
             }
         });
 
@@ -252,8 +317,7 @@ public class MainActivity extends Activity {
                 intent.setSelector(null);
                 startActivity(intent);
             } else {
-                // mailto:, tel:, etc.
-                startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                startActivity(new Intent(Intent.ACTION_VIEW, uri)); // mailto:, tel:, ...
             }
         } catch (Exception e) {
             toast("Cannot open this link");
@@ -295,17 +359,19 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------------------------------ wipe
+    private void updateNavButtons() {
+        if (btnBack == null) return;
+        btnBack.setAlpha(webView.canGoBack() ? 1f : 0.3f);
+        btnForward.setAlpha(webView.canGoForward() ? 1f : 0.3f);
+    }
+
+    // ================================================================== wipe
 
     /** Erase login, cookies, history, cache, web storage and saved form data. */
     @SuppressWarnings("deprecation")
     private void wipeAllData() {
         webView.stopLoading();
-
-        CookieManager cm = CookieManager.getInstance();
-        cm.removeAllCookies(null);
-        cm.removeSessionCookies(null);
-        cm.flush();
+        webView.loadUrl("about:blank");
 
         WebStorage.getInstance().deleteAllData();
         GeolocationPermissions.getInstance().clearAll();
@@ -328,9 +394,16 @@ public class MainActivity extends Activity {
         deleteContents(new File(webViewDir, "Default/Local Storage"));
         deleteContents(new File(webViewDir, "Default/Session Storage"));
 
-        siteLoaded = false;
         clearHistoryOnNextLoad = true;
-        webView.loadUrl("about:blank");
+        prefs.edit().putBoolean(KEY_SETUP_DONE, false).commit();   // show Home again after next unlock
+        CookieManager cm = CookieManager.getInstance();
+        cm.removeSessionCookies(null);
+        cm.removeAllCookies(done -> {
+            cm.flush();
+            // Pre-load a fresh (logged-out) page behind the lock screen.
+            lastLoadedHome = homeUrl();
+            webView.loadUrl(lastLoadedHome);
+        });
     }
 
     private static void deleteContents(File dir) {
@@ -344,18 +417,36 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ------------------------------------------------------------------ PIN logic
+    // ================================================================== PIN logic
 
     private boolean hasPin() {
         return prefs.getString(KEY_HASH, null) != null;
     }
 
+    /** True while the user is creating a first or new passcode. */
+    private boolean settingPin() {
+        return !hasPin() || changingPin;
+    }
+
+    /** First step of creating a passcode (the ✓ key is used here). */
+    private boolean isCreating() {
+        return settingPin() && newPinFirstEntry == null;
+    }
+
+    /** Length of the saved passcode (older installs used a fixed 4). */
+    private int savedPinLength() {
+        return prefs.getInt(KEY_LEN, 4);
+    }
+
     private void showLock(String message) {
+        changingPin = false;
         entered.setLength(0);
         newPinFirstEntry = null;
         inputBlocked = false;
+        hideKeyboard();
         subtitleText.setText(hasPin() ? "Enter your passcode" : "Create a passcode");
         errorText.setText(message == null ? "" : message);
+        cancelText.setVisibility(View.INVISIBLE);
         updateDots(false);
         lockView.animate().cancel();
         lockView.setAlpha(1f);
@@ -364,32 +455,72 @@ public class MainActivity extends Activity {
         setBars(true);
     }
 
+    private void startChangePin() {
+        hideKeyboard();
+        changingPin = true;
+        entered.setLength(0);
+        newPinFirstEntry = null;
+        inputBlocked = false;
+        subtitleText.setText("Create a new passcode");
+        errorText.setText("");
+        cancelText.setVisibility(View.VISIBLE);
+        updateDots(false);
+        lockView.animate().cancel();
+        lockView.setAlpha(1f);
+        lockView.setVisibility(View.VISIBLE);
+        lockView.bringToFront();
+        setBars(true);
+    }
+
+    private void cancelChangePin() {
+        changingPin = false;
+        newPinFirstEntry = null;
+        hideLock();
+    }
+
+    private boolean setupDone() {
+        return prefs.getBoolean(KEY_SETUP_DONE, false);
+    }
+
     private void unlock() {
+        if (!setupDone()) {
+            // Settings not saved yet (first launch, or after data was erased): show Home once.
+            showHome();
+        }
+        hideLock();
+    }
+
+    private void hideLock() {
         entered.setLength(0);
         errorText.setText("");
         inputBlocked = true;
         setBars(false);
-        lockView.animate().alpha(0f).setDuration(220).withEndAction(() -> {
+        lockView.animate().alpha(0f).setDuration(150).withEndAction(() -> {
             lockView.setVisibility(View.GONE);
             lockView.setAlpha(1f);
             inputBlocked = false;
+            cancelText.setVisibility(View.INVISIBLE);
             updateDots(false);
         }).start();
-        if (!siteLoaded) {
-            siteLoaded = true;
-            webView.loadUrl(HOME_URL);
-        }
     }
 
     private void onDigit(String d) {
-        if (inputBlocked || entered.length() >= PIN_LENGTH) return;
+        if (inputBlocked || entered.length() >= PIN_MAX) return;
         errorText.setText("");
         entered.append(d);
         updateDots(false);
-        if (entered.length() == PIN_LENGTH) {
+
+        int target;
+        if (!settingPin()) {
+            target = savedPinLength();                 // unlock as soon as the full passcode is typed
+        } else if (newPinFirstEntry != null) {
+            target = newPinFirstEntry.length();        // confirming a new passcode
+        } else {
+            return;                                    // creating: user taps ✓ when done
+        }
+        if (entered.length() == target) {
             inputBlocked = true;
-            // short pause so the last dot is visible before checking
-            lockView.postDelayed(this::submit, 120);
+            lockView.postDelayed(this::submit, 90);    // let the last dot show first
         }
     }
 
@@ -399,23 +530,37 @@ public class MainActivity extends Activity {
         updateDots(false);
     }
 
+    /** ✓ key – only used while creating a passcode. */
+    private void onConfirmKey() {
+        if (inputBlocked || !isCreating()) return;
+        if (entered.length() < PIN_MIN) {
+            errorText.setText("Use at least " + PIN_MIN + " digits");
+            return;
+        }
+        submit();
+    }
+
     private void submit() {
         String pin = entered.toString();
 
-        if (!hasPin()) {
+        if (settingPin()) {
             if (newPinFirstEntry == null) {
                 newPinFirstEntry = pin;
                 entered.setLength(0);
+                subtitleText.setText(changingPin ? "Confirm new passcode" : "Confirm your passcode");
+                errorText.setText("");
                 updateDots(false);
-                subtitleText.setText("Confirm your passcode");
                 inputBlocked = false;
             } else if (newPinFirstEntry.equals(pin)) {
+                boolean wasChange = changingPin;
                 savePin(pin);
                 newPinFirstEntry = null;
+                changingPin = false;
+                if (wasChange) toast("Passcode changed");
                 unlock();
             } else {
                 newPinFirstEntry = null;
-                subtitleText.setText("Create a passcode");
+                subtitleText.setText(changingPin ? "Create a new passcode" : "Create a passcode");
                 rejectInput("Passcodes didn't match");
             }
             return;
@@ -438,6 +583,7 @@ public class MainActivity extends Activity {
 
     /** Red dots + shake + vibration, then reset. */
     private void rejectInput(String message) {
+        inputBlocked = true;
         updateDots(true);
         errorText.setText(message);
         dotsRow.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -459,6 +605,7 @@ public class MainActivity extends Activity {
         prefs.edit()
                 .putString(KEY_SALT, saltB64)
                 .putString(KEY_HASH, hash(saltB64, pin))
+                .putInt(KEY_LEN, pin.length())
                 .putInt(KEY_FAILS, 0)
                 .commit();
     }
@@ -484,70 +631,473 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Dots grow with the input: at least 4 are shown and more appear as you type,
+     * so the real passcode length is never revealed.
+     */
     private void updateDots(boolean error) {
-        for (int i = 0; i < PIN_LENGTH; i++) {
+        int count = Math.max(PIN_MIN, entered.length());
+        int size = count > 10 ? dp(10) : dp(14);
+        int gap = count > 10 ? dp(4) : (count > 6 ? dp(7) : dp(11));
+        dotsRow.removeAllViews();
+        for (int i = 0; i < count; i++) {
+            View dot = new View(this);
             GradientDrawable d = new GradientDrawable();
             d.setShape(GradientDrawable.OVAL);
-            int color = error ? cError : cDotFill;
             if (error || i < entered.length()) {
+                int color = error ? cError : cDotFill;
                 d.setColor(color);
                 d.setStroke(dp(2), color);
             } else {
                 d.setColor(Color.TRANSPARENT);
                 d.setStroke(dp(2), cDotEmpty);
             }
-            dots[i].setBackground(d);
+            dot.setBackground(d);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+            lp.setMargins(gap, 0, gap, 0);
+            dotsRow.addView(dot, lp);
+        }
+        if (confirmKey != null) {
+            confirmKey.setVisibility(isCreating() ? View.VISIBLE : View.INVISIBLE);
+            confirmKey.setAlpha(entered.length() >= PIN_MIN ? 1f : 0.35f);
         }
     }
 
-    // ------------------------------------------------------------------ lock screen UI
+    // ================================================================== theme
 
     private static final int COLOR_ACCENT = 0xFF2F6BFF;
 
-    // Theme palette (filled by loadPalette() from the phone's light/dark setting)
     private boolean dark;
     private int cBgTop, cBgBottom, cText, cMuted, cError, cDotFill, cDotEmpty;
-    private int cKeyFill, cRipple, cKeyStroke, cPageBar;
+    private int cKeyFill, cRipple, cKeyStroke, cPageBar, cSurface, cField, cDivider, cBarIcon;
 
     private void loadPalette() {
         dark = (getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         if (dark) {
-            cBgTop = 0xFF0B1220;  cBgBottom = 0xFF16213A;
-            cText = Color.WHITE;  cMuted = 0xFF94A3B8;
-            cError = 0xFFFF5A5F;  cDotFill = Color.WHITE;  cDotEmpty = 0x99FFFFFF;
-            cKeyFill = 0x1AFFFFFF; cRipple = 0x40FFFFFF;  cKeyStroke = Color.TRANSPARENT;
-            cPageBar = 0xFF19191A;
+            cBgTop = 0xFF0B1220;   cBgBottom = 0xFF16213A;
+            cText = Color.WHITE;   cMuted = 0xFF94A3B8;
+            cError = 0xFFFF5A5F;   cDotFill = Color.WHITE;   cDotEmpty = 0x99FFFFFF;
+            cKeyFill = 0x1AFFFFFF; cRipple = 0x40FFFFFF;     cKeyStroke = Color.TRANSPARENT;
+            cPageBar = 0xFF111827; cSurface = 0xFF1A2540;    cField = 0xFF0F172A;
+            cDivider = 0x1FFFFFFF; cBarIcon = 0xFFE2E8F0;
         } else {
-            cBgTop = 0xFFFFFFFF;  cBgBottom = 0xFFEEF2F8;
-            cText = 0xFF0F172A;   cMuted = 0xFF64748B;
-            cError = 0xFFE5484D;  cDotFill = COLOR_ACCENT; cDotEmpty = 0x800F172A;
-            cKeyFill = 0xFFFFFFFF; cRipple = 0x262F6BFF; cKeyStroke = 0x140F172A;
-            cPageBar = Color.WHITE;
+            cBgTop = 0xFFFFFFFF;   cBgBottom = 0xFFEEF2F8;
+            cText = 0xFF0F172A;    cMuted = 0xFF64748B;
+            cError = 0xFFE5484D;   cDotFill = COLOR_ACCENT;  cDotEmpty = 0x800F172A;
+            cKeyFill = 0xFFFFFFFF; cRipple = 0x262F6BFF;     cKeyStroke = 0x140F172A;
+            cPageBar = 0xFFFFFFFF; cSurface = 0xFFFFFFFF;    cField = 0xFFF1F5F9;
+            cDivider = 0x140F172A; cBarIcon = 0xFF334155;
         }
     }
 
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        boolean wasDark = dark;
-        loadPalette();
-        if (wasDark != dark) {
-            // Rebuild the lock screen in the new theme, keeping its state.
-            boolean visible = lockView.getVisibility() == View.VISIBLE;
-            CharSequence sub = subtitleText.getText();
-            CharSequence err = errorText.getText();
-            root.removeView(lockView);
-            lockView = buildLockView();
-            root.addView(lockView, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            subtitleText.setText(sub);
-            errorText.setText(err);
-            updateDots(false);
-            lockView.setVisibility(visible ? View.VISIBLE : View.GONE);
-            setBars(visible);
-        }
+    /** Rebuild all native screens in the current light/dark theme, keeping state. */
+    private void rebuildChrome() {
+        boolean lockVisible = lockView.getVisibility() == View.VISIBLE;
+        boolean homeVisible = homeView.getVisibility() == View.VISIBLE;
+        CharSequence sub = subtitleText.getText();
+        CharSequence err = errorText.getText();
+        int cancelVis = cancelText.getVisibility();
+        String typedUrl = urlField.getText().toString();
+
+        browserColumn.removeView(bottomBar);
+        bottomBar = buildBottomBar();
+        browserColumn.addView(bottomBar);
+        updateNavButtons();
+
+        root.removeView(homeView);
+        homeView = buildHomeView();
+        urlField.setText(typedUrl);
+        homeView.setVisibility(homeVisible ? View.VISIBLE : View.GONE);
+        root.addView(homeView, matchParent());
+
+        root.removeView(lockView);
+        lockView = buildLockView();
+        subtitleText.setText(sub);
+        errorText.setText(err);
+        cancelText.setVisibility(cancelVis);
+        updateDots(false);
+        lockView.setVisibility(lockVisible ? View.VISIBLE : View.GONE);
+        root.addView(lockView, matchParent());
+
+        setBars(lockVisible);
     }
+
+    /** Status/navigation bars match the lock screen, or the app when unlocked. */
+    @SuppressWarnings("deprecation")
+    private void setBars(boolean locked) {
+        boolean overHome = !locked && homeView != null && homeView.getVisibility() == View.VISIBLE;
+        getWindow().setStatusBarColor(locked || overHome ? cBgTop : cPageBar);
+        getWindow().setNavigationBarColor(cPageBar);
+        if (locked) getWindow().setNavigationBarColor(cBgBottom);
+        View decor = getWindow().getDecorView();
+        int flags = 0;
+        if (!dark) {
+            flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+        }
+        decor.setSystemUiVisibility(flags);
+    }
+
+    // ================================================================== bottom bar
+
+    private LinearLayout buildBottomBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cPageBar);
+        bar.setBackground(bg);
+        bar.setElevation(dp(8));
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+
+        btnBack = barButton(R.drawable.ic_back, "Back", v -> {
+            if (webView.canGoBack()) webView.goBack();
+        });
+        btnForward = barButton(R.drawable.ic_forward, "Forward", v -> {
+            if (webView.canGoForward()) webView.goForward();
+        });
+        ImageView reload = barButton(R.drawable.ic_refresh, "Reload", v -> webView.reload());
+        ImageView lock = barButton(R.drawable.ic_lock, "Lock", v -> showLock(null));
+        for (View b : new View[]{btnBack, btnForward, reload, lock}) {
+            bar.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        }
+        return bar;
+    }
+
+    private ImageView barButton(int icon, String label, View.OnClickListener click) {
+        ImageView b = new ImageView(this);
+        b.setImageResource(icon);
+        b.setColorFilter(cBarIcon, PorterDuff.Mode.SRC_IN);
+        b.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        b.setPadding(dp(14), dp(14), dp(14), dp(14));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), null, null));
+        b.setContentDescription(label);
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    // ================================================================== home (control centre)
+
+    private void showHome() {
+        urlField.setText(homeUrl());
+        homeSiteText.setText(Uri.parse(homeUrl()).getHost());
+        homeView.setAlpha(0f);
+        homeView.setVisibility(View.VISIBLE);
+        homeView.animate().alpha(1f).setDuration(150).start();
+        lockView.bringToFront();
+        setBars(false);
+    }
+
+    private void hideHome() {
+        hideKeyboard();
+        homeView.animate().alpha(0f).setDuration(150).withEndAction(() -> {
+            homeView.setVisibility(View.GONE);
+            homeView.setAlpha(1f);
+            setBars(false);
+        }).start();
+    }
+
+    private void saveUrlAndOpen() {
+        String raw = urlField.getText().toString().trim();
+        if (raw.isEmpty()) {
+            raw = DEFAULT_URL;
+        }
+        if (!raw.contains("://")) {
+            raw = "https://" + raw;
+        }
+        if (!URLUtil.isHttpsUrl(raw) && !URLUtil.isHttpUrl(raw)) {
+            toast("Please enter a valid web address");
+            return;
+        }
+        prefs.edit().putString(KEY_URL, raw).putBoolean(KEY_SETUP_DONE, true).apply();
+        homeSiteText.setText(Uri.parse(raw).getHost());
+        String current = webView.getUrl();
+        if (current == null || current.startsWith("about:") || !raw.equals(lastLoadedHome)) {
+            lastLoadedHome = raw;
+            webView.loadUrl(raw);
+        }
+        hideHome();
+    }
+
+    private View buildHomeView() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{cBgTop, cBgBottom}));
+        scroll.setClickable(true);
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(24), dp(20), dp(28));
+        scroll.addView(col);
+
+        // ---- header
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(logoView(dp(52), dp(14)), new LinearLayout.LayoutParams(dp(52), dp(52)));
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(dp(14), 0, 0, 0);
+        TextView t = text("Mail Secure", 22, cText, true);
+        homeSiteText = text(Uri.parse(homeUrl()).getHost(), 14, cMuted, false);
+        titles.addView(t);
+        titles.addView(homeSiteText);
+        header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ImageView close = new ImageView(this);
+        close.setImageResource(R.drawable.ic_chevron);
+        close.setRotation(90);
+        close.setColorFilter(cMuted, PorterDuff.Mode.SRC_IN);
+        close.setPadding(dp(10), dp(10), dp(10), dp(10));
+        close.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), null, null));
+        close.setContentDescription("Close");
+        close.setOnClickListener(v -> saveUrlAndOpen());
+        header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        col.addView(header);
+
+        // ---- primary action
+        View open = primaryButton("Open Mail", R.drawable.ic_mail, 17);
+        open.setOnClickListener(v -> saveUrlAndOpen());
+        LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
+        openLp.setMargins(0, dp(24), 0, 0);
+        col.addView(open, openLp);
+
+        // ---- website
+        col.addView(sectionLabel("WEBSITE"));
+        LinearLayout webCard = card();
+        webCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        TextView urlLabel = text("Address that opens in the app", 13, cMuted, false);
+        webCard.addView(urlLabel);
+
+        urlField = new EditText(this);
+        urlField.setText(homeUrl());
+        urlField.setSingleLine(true);
+        urlField.setTextSize(16);
+        urlField.setTextColor(cText);
+        urlField.setHintTextColor(cMuted);
+        urlField.setHint("e.mail.ru");
+        urlField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        urlField.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlField.setOnEditorActionListener((v, id, e) -> {
+            saveUrlAndOpen();
+            return true;
+        });
+        GradientDrawable fieldBg = new GradientDrawable();
+        fieldBg.setColor(cField);
+        fieldBg.setCornerRadius(dp(12));
+        fieldBg.setStroke(dp(1), cDivider);
+        urlField.setBackground(fieldBg);
+        urlField.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams fieldLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fieldLp.setMargins(0, dp(8), 0, dp(12));
+        webCard.addView(urlField, fieldLp);
+
+        LinearLayout urlButtons = new LinearLayout(this);
+        urlButtons.setOrientation(LinearLayout.HORIZONTAL);
+        TextView reset = secondaryButton("Reset to e.mail.ru");
+        reset.setOnClickListener(v -> urlField.setText(DEFAULT_URL));
+        View go = primaryButton("Save & open", 0, 15);
+        go.setOnClickListener(v -> saveUrlAndOpen());
+        LinearLayout.LayoutParams half1 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        half1.setMargins(0, 0, dp(6), 0);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        half2.setMargins(dp(6), 0, 0, 0);
+        urlButtons.addView(reset, half1);
+        urlButtons.addView(go, half2);
+        webCard.addView(urlButtons);
+        col.addView(webCard);
+
+        // ---- security
+        col.addView(sectionLabel("SECURITY"));
+        LinearLayout secCard = card();
+        secCard.addView(row(R.drawable.ic_key, "Change passcode", "4 to 16 digits",
+                COLOR_ACCENT, v -> startChangePin()));
+        secCard.addView(divider());
+        secCard.addView(row(R.drawable.ic_lock, "Lock now", null,
+                COLOR_ACCENT, v -> showLock(null)));
+        secCard.addView(divider());
+        secCard.addView(row(R.drawable.ic_trash, "Clear browsing data",
+                "Signs you out and erases history", cError, v -> confirmClearData()));
+        col.addView(secCard);
+
+        // ---- page
+        col.addView(sectionLabel("PAGE"));
+        LinearLayout pageCard = card();
+        pageCard.addView(row(R.drawable.ic_refresh, "Reload page", null,
+                COLOR_ACCENT, v -> {
+                    prefs.edit().putBoolean(KEY_SETUP_DONE, true).apply();
+                    webView.reload();
+                    hideHome();
+                }));
+        pageCard.addView(divider());
+        pageCard.addView(row(R.drawable.ic_globe, "Go to start page", null,
+                COLOR_ACCENT, v -> {
+                    saveUrlAndOpen();
+                }));
+        col.addView(pageCard);
+
+        TextView footer = text("Mail Secure 1.0", 12, cMuted, false);
+        footer.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fLp.setMargins(0, dp(24), 0, 0);
+        col.addView(footer, fLp);
+        return scroll;
+    }
+
+    private void confirmClearData() {
+        new AlertDialog.Builder(this,
+                dark ? android.R.style.Theme_Material_Dialog_Alert
+                        : android.R.style.Theme_Material_Light_Dialog_Alert)
+                .setTitle("Clear browsing data?")
+                .setMessage("You will be signed out and all history, cookies and cache will be erased.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear", (d, w) -> {
+                    wipeAllData();
+                    toast("Browsing data cleared");
+                })
+                .show();
+    }
+
+    // ---- small UI builders
+
+    private View logoView(int size, int radius) {
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_XY);
+        logo.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+            }
+        });
+        logo.setClipToOutline(true);
+        logo.setElevation(dp(6));
+        return logo;
+    }
+
+    private TextView text(String s, int sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        return t;
+    }
+
+    private TextView sectionLabel(String s) {
+        TextView t = text(s, 12, cMuted, true);
+        t.setLetterSpacing(0.12f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(4), dp(26), 0, dp(8));
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private LinearLayout card() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(cSurface);
+        bg.setCornerRadius(dp(16));
+        bg.setStroke(dp(1), cDivider);
+        c.setBackground(bg);
+        if (!dark) c.setElevation(dp(1));
+        return c;
+    }
+
+    private View divider() {
+        View d = new View(this);
+        d.setBackgroundColor(cDivider);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1) / 2));
+        lp.setMargins(dp(56), 0, 0, 0);
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private View row(int icon, String title, String subtitle, int iconColor,
+                     View.OnClickListener click) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(16), dp(14), dp(12), dp(14));
+        r.setMinimumHeight(dp(56));
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(dp(16));
+        r.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), null, mask));
+        r.setClickable(true);
+        r.setOnClickListener(click);
+
+        ImageView ic = new ImageView(this);
+        ic.setImageResource(icon);
+        ic.setColorFilter(iconColor, PorterDuff.Mode.SRC_IN);
+        r.addView(ic, new LinearLayout.LayoutParams(dp(24), dp(24)));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(dp(16), 0, dp(8), 0);
+        texts.addView(text(title, 16, iconColor == cError ? cError : cText, false));
+        if (subtitle != null) texts.addView(text(subtitle, 13, cMuted, false));
+        r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        ImageView chev = new ImageView(this);
+        chev.setImageResource(R.drawable.ic_chevron);
+        chev.setColorFilter(cMuted, PorterDuff.Mode.SRC_IN);
+        r.addView(chev, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        return r;
+    }
+
+    /** Blue gradient button with optional leading icon, content centred. */
+    private LinearLayout primaryButton(String label, int icon, int textSp) {
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.HORIZONTAL);
+        b.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF4F8BFF, COLOR_ACCENT});
+        bg.setCornerRadius(dp(14));
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(dp(14));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), bg, mask));
+        b.setElevation(dp(3));
+        b.setClickable(true);
+        if (icon != 0) {
+            ImageView ic = new ImageView(this);
+            ic.setImageResource(icon);
+            ic.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(22), dp(22));
+            lp.setMargins(0, 0, dp(10), 0);
+            b.addView(ic, lp);
+        }
+        b.addView(text(label, textSp, Color.WHITE, true));
+        return b;
+    }
+
+    private TextView secondaryButton(String label) {
+        TextView b = text(label, 15, COLOR_ACCENT, true);
+        b.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.TRANSPARENT);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), COLOR_ACCENT);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(dp(14));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple), bg, mask));
+        b.setClickable(true);
+        return b;
+    }
+
+    // ================================================================== lock screen UI
 
     private LinearLayout buildLockView() {
         LinearLayout v = new LinearLayout(this);
@@ -557,7 +1107,17 @@ public class MainActivity extends Activity {
                 new int[]{cBgTop, cBgBottom}));
         v.setClickable(true);   // block touches to the page underneath
         v.setFocusable(true);
-        v.setPadding(dp(24), dp(24), dp(24), dp(36));
+        v.setPadding(dp(24), dp(12), dp(24), dp(36));
+
+        // "Cancel" (only while changing the passcode)
+        cancelText = text("Cancel", 16, COLOR_ACCENT, true);
+        cancelText.setPadding(dp(8), dp(10), dp(8), dp(10));
+        cancelText.setVisibility(View.INVISIBLE);
+        cancelText.setOnClickListener(x -> cancelChangePin());
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.gravity = Gravity.END;
+        v.addView(cancelText, cLp);
 
         // ---- header (takes remaining space, content centred)
         LinearLayout header = new LinearLayout(this);
@@ -566,49 +1126,26 @@ public class MainActivity extends Activity {
         v.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        FrameLayout badge = new FrameLayout(this);
-        GradientDrawable badgeBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xFF4F8BFF, COLOR_ACCENT});
-        badgeBg.setShape(GradientDrawable.OVAL);
-        badge.setBackground(badgeBg);
-        badge.setElevation(dp(6));
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(android.R.drawable.sym_action_email);
-        icon.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
-        badge.addView(icon, new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER));
-        header.addView(badge, new LinearLayout.LayoutParams(dp(68), dp(68)));
+        header.addView(logoView(dp(76), dp(20)), new LinearLayout.LayoutParams(dp(76), dp(76)));
 
-        TextView title = new TextView(this);
-        title.setText("Mail Secure");
-        title.setTextColor(cText);
-        title.setTextSize(22);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        TextView title = text("Mail Secure", 22, cText, true);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(18), 0, dp(4));
         header.addView(title);
 
-        subtitleText = new TextView(this);
-        subtitleText.setTextColor(cMuted);
-        subtitleText.setTextSize(15);
+        subtitleText = text("", 15, cMuted, false);
         subtitleText.setGravity(Gravity.CENTER);
         header.addView(subtitleText);
 
         dotsRow = new LinearLayout(this);
         dotsRow.setOrientation(LinearLayout.HORIZONTAL);
         dotsRow.setGravity(Gravity.CENTER);
-        dotsRow.setPadding(0, dp(28), 0, dp(14));
-        for (int i = 0; i < PIN_LENGTH; i++) {
-            View dot = new View(this);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(14), dp(14));
-            lp.setMargins(dp(11), 0, dp(11), 0);
-            dotsRow.addView(dot, lp);
-            dots[i] = dot;
-        }
-        header.addView(dotsRow);
+        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(14));
+        dotsLp.setMargins(0, dp(28), 0, dp(14));
+        header.addView(dotsRow, dotsLp);
 
-        errorText = new TextView(this);
-        errorText.setTextColor(cError);
-        errorText.setTextSize(13);
+        errorText = text("", 13, cError, false);
         errorText.setGravity(Gravity.CENTER);
         errorText.setMinHeight(dp(20));
         header.addView(errorText);
@@ -618,15 +1155,16 @@ public class MainActivity extends Activity {
                 {"1", ""}, {"2", "ABC"}, {"3", "DEF"},
                 {"4", "GHI"}, {"5", "JKL"}, {"6", "MNO"},
                 {"7", "PQRS"}, {"8", "TUV"}, {"9", "WXYZ"},
-                {null, null}, {"0", ""}, {"DEL", null}
+                {"OK", null}, {"0", ""}, {"DEL", null}
         };
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(3);
         int size = dp(74);
         for (String[] k : keys) {
             View key;
-            if (k[0] == null) {
-                key = new View(this);
+            if (k[0].equals("OK")) {
+                key = buildConfirmKey();
+                confirmKey = key;
             } else if (k[0].equals("DEL")) {
                 key = buildDeleteKey();
             } else {
@@ -660,20 +1198,14 @@ public class MainActivity extends Activity {
         key.setContentDescription(digit);
         if (!dark) key.setElevation(dp(2));   // soft shadow on light keys
 
-        TextView num = new TextView(this);
-        num.setText(digit);
-        num.setTextColor(cText);
-        num.setTextSize(30);
+        TextView num = text(digit, 30, cText, false);
         num.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         num.setGravity(Gravity.CENTER);
         num.setIncludeFontPadding(false);
         key.addView(num);
 
         if (!letters.isEmpty()) {
-            TextView sub = new TextView(this);
-            sub.setText(letters);
-            sub.setTextColor(cMuted);
-            sub.setTextSize(9);
+            TextView sub = text(letters, 9, cMuted, false);
             sub.setLetterSpacing(0.2f);
             sub.setGravity(Gravity.CENTER);
             sub.setIncludeFontPadding(false);
@@ -684,6 +1216,31 @@ public class MainActivity extends Activity {
         key.setOnClickListener(x -> {
             x.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             onDigit(digit);
+        });
+        return key;
+    }
+
+    /** Round blue ✓ key – shown only while creating a passcode. */
+    private View buildConfirmKey() {
+        FrameLayout key = new FrameLayout(this);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setShape(GradientDrawable.OVAL);
+        fill.setColor(COLOR_ACCENT);
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(Color.WHITE);
+        key.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), fill, mask));
+        key.setClickable(true);
+        key.setFocusable(true);
+        key.setContentDescription("Continue");
+
+        ImageView img = new ImageView(this);
+        img.setImageResource(R.drawable.ic_check);
+        key.addView(img, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER));
+
+        key.setOnClickListener(x -> {
+            x.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            onConfirmKey();
         });
         return key;
     }
@@ -699,7 +1256,7 @@ public class MainActivity extends Activity {
         key.setContentDescription("Delete");
 
         ImageView img = new ImageView(this);
-        img.setImageResource(android.R.drawable.ic_input_delete);
+        img.setImageResource(R.drawable.ic_backspace);
         img.setColorFilter(cText, PorterDuff.Mode.SRC_IN);
         key.addView(img, new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
 
@@ -717,23 +1274,20 @@ public class MainActivity extends Activity {
         return key;
     }
 
-    /** Dark status/navigation bars on the lock screen, light ones over the mail site. */
-    @SuppressWarnings("deprecation")
-    private void setBars(boolean locked) {
-        getWindow().setStatusBarColor(locked ? cBgTop : cPageBar);
-        getWindow().setNavigationBarColor(locked ? cBgBottom : cPageBar);
-        View decor = getWindow().getDecorView();
-        int flags = 0;
-        if (!dark) {
-            flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            }
-        }
-        decor.setSystemUiVisibility(flags);
+    // ================================================================== helpers
+
+    private FrameLayout.LayoutParams matchParent() {
+        return new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
     }
 
-    // ------------------------------------------------------------------ helpers
+    private void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && root != null) {
+            imm.hideSoftInputFromWindow(root.getWindowToken(), 0);
+        }
+        if (urlField != null) urlField.clearFocus();
+    }
 
     private int dp(int value) {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
