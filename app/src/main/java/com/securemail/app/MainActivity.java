@@ -56,6 +56,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Locale;
 
 /**
  * Mail Secure: a passcode-protected single-site browser (default https://e.mail.ru/).
@@ -64,6 +65,12 @@ import java.security.SecureRandom;
 public class MainActivity extends Activity {
 
     private static final String DEFAULT_URL = "https://e.mail.ru/";
+    /** Sign-in and attachment hosts that must stay in the app, or login/downloads would break. */
+    private static final String[] IN_APP_SITES = {
+            "mail.ru", "attachmail.ru", "datacloudmail.ru",
+            "id.vk.com", "id.vk.ru", "login.vk.com", "login.vk.ru", "oauth.vk.com", "oauth.vk.ru",
+            "accounts.google.com", "login.live.com", "login.microsoftonline.com"
+    };
     private static final int MAX_WRONG_ATTEMPTS = 2;
     private static final int PIN_MIN = 4;
     private static final int PIN_MAX = 16;
@@ -249,7 +256,7 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleUrl(view, request.getUrl());
+                return handleUrl(view, request.getUrl(), request.isForMainFrame());
             }
 
             @Override
@@ -299,17 +306,26 @@ public class MainActivity extends Activity {
                 startDownload(url, userAgent, contentDisposition, mimeType));
     }
 
-    private boolean handleUrl(WebView view, Uri uri) {
+    private boolean handleUrl(WebView view, Uri uri, boolean mainFrame) {
         String scheme = uri.getScheme();
         if ("http".equals(scheme) || "https".equals(scheme)) {
-            return false; // stay inside the app
+            if (mainFrame && opensOutside(view, uri)) {
+                openInBrowser(uri);
+                return true;
+            }
+            return false; // mail site, sign-in or embedded frame: stay inside the app
         }
         try {
             if ("intent".equals(scheme)) {
                 Intent intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME);
                 String fallback = intent.getStringExtra("browser_fallback_url");
                 if (fallback != null) {
-                    view.loadUrl(fallback);
+                    Uri target = Uri.parse(fallback);
+                    if (URLUtil.isNetworkUrl(fallback) && opensOutside(view, target)) {
+                        openInBrowser(target);
+                    } else {
+                        view.loadUrl(fallback);
+                    }
                     return true;
                 }
                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
@@ -323,6 +339,62 @@ public class MainActivity extends Activity {
             toast("Cannot open this link");
         }
         return true;
+    }
+
+    /** True when a web link leads away from the mail site and belongs in the phone's browser. */
+    private boolean opensOutside(WebView view, Uri uri) {
+        if (lockView == null || lockView.getVisibility() == View.VISIBLE) {
+            return false; // never launch another app from behind the lock screen
+        }
+        String home = Uri.parse(homeUrl()).getHost();
+        String current = view.getUrl() == null ? null : Uri.parse(view.getUrl()).getHost();
+        // In the middle of a sign-in on another site: let it finish inside the app.
+        return isInAppHost(current, home) && !isSignInHost(current)
+                && !isInAppHost(uri.getHost(), home);
+    }
+
+    private static boolean isSignInHost(String host) {
+        return host != null && (host.startsWith("id.") || host.startsWith("login.")
+                || host.startsWith("oauth.") || host.startsWith("accounts."));
+    }
+
+    /** True for the home site (with its subdomains) and the hosts in IN_APP_SITES. */
+    static boolean isInAppHost(String host, String home) {
+        if (host == null) return false;
+        host = host.toLowerCase(Locale.ROOT);
+        if (home != null && isUnder(host, baseDomain(home.toLowerCase(Locale.ROOT)))) return true;
+        for (String site : IN_APP_SITES) {
+            if (isUnder(host, site)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isUnder(String host, String domain) {
+        return host.equals(domain) || host.endsWith("." + domain);
+    }
+
+    /** e.mail.ru -> mail.ru, mail.yahoo.co.uk -> yahoo.co.uk */
+    private static String baseDomain(String host) {
+        String[] p = host.split("\\.");
+        int n = p.length;
+        if (n <= 2 || Character.isDigit(p[n - 1].charAt(0))) return host; // short name or IP
+        boolean twoPartSuffix = p[n - 1].length() == 2 && p[n - 2].length() <= 3;
+        String base = p[n - 2] + "." + p[n - 1];
+        return twoPartSuffix ? p[n - 3] + "." + base : base;
+    }
+
+    private void openInBrowser(Uri uri) {
+        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+        intent.addCategory(Intent.CATEGORY_BROWSABLE);
+        // The selector picks the default browser rather than an app that claims the link.
+        Intent browser = new Intent(Intent.ACTION_VIEW, Uri.fromParts("http", "", null));
+        browser.addCategory(Intent.CATEGORY_BROWSABLE);
+        intent.setSelector(browser);
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            toast("No browser found to open this link");
+        }
     }
 
     private void startDownload(String url, String userAgent, String contentDisposition,
